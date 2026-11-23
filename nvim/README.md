@@ -33,6 +33,7 @@ AGENT.md
 ```bash
 brew install neovim tree-sitter-cli lazygit
 brew install imagemagick   # required by image.nvim (magick_cli processor) for inline image viewing
+brew install poppler       # pdftotext, used to open *.pdf as text
 ```
 
 image.nvim also needs a terminal that speaks the Kitty graphics protocol (Ghostty/Kitty/WezTerm). Inside tmux, set `allow-passthrough on` in `~/.config/tmux/tmux.conf` (not part of this backup).
@@ -51,6 +52,7 @@ image.nvim also needs a terminal that speaks the Kitty graphics protocol (Ghostt
 8. Custom statusline — git branch + diff stats + line:col; winbar shows file path
 9. `require 'kickstart.plugins.gitsigns'` enabled (recommended gitsigns keymaps)
 10. Enables `{ import = 'custom.plugins' }` to load custom plugin specs
+11. `*.pdf` opens as read-only text extracted by `pdftotext -layout` (poppler)
 
 ## Usage
 

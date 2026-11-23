@@ -1,5 +1,5 @@
 diff --git a/init.lua b/init.lua
-index 8d1f19a..bb57c36 100644
+index 8d1f19a..77160d5 100644
 --- a/init.lua
 +++ b/init.lua
 @@ -91,7 +91,7 @@ vim.g.mapleader = ' '
@@ -38,7 +38,34 @@ index 8d1f19a..bb57c36 100644
  -- Exit terminal mode in the builtin terminal with a shortcut that is a bit easier
  -- for people to discover. Otherwise, you normally need to press <C-\><C-n>, which
  -- is not what someone will guess without a bit more experience.
-@@ -286,6 +295,10 @@ require('lazy').setup({
+@@ -230,6 +239,26 @@ vim.api.nvim_create_autocmd('TextYankPost', {
+   callback = function() vim.hl.on_yank() end,
+ })
+ 
++vim.api.nvim_create_autocmd('BufReadCmd', {
++  desc = 'Show PDF as extracted text',
++  group = vim.api.nvim_create_augroup('custom-pdf-text', { clear = true }),
++  pattern = '*.pdf',
++  callback = function(ev)
++    local lines
++    if vim.fn.executable 'pdftotext' == 0 then
++      lines = { 'pdftotext not found: brew install poppler' }
++    else
++      local res = vim.system({ 'pdftotext', '-layout', ev.match, '-' }, { text = true }):wait()
++      lines = vim.split(res.code == 0 and res.stdout or res.stderr, '\n')
++    end
++    vim.bo[ev.buf].modifiable = true -- so :e can reload it
++    vim.api.nvim_buf_set_lines(ev.buf, 0, -1, false, lines)
++    vim.bo[ev.buf].buftype = 'nowrite'
++    vim.bo[ev.buf].modified = false
++    vim.bo[ev.buf].modifiable = false
++  end,
++})
++
+ -- [[ Install `lazy.nvim` plugin manager ]]
+ --    See `:help lazy.nvim.txt` or https://github.com/folke/lazy.nvim for more info
+ local lazypath = vim.fn.stdpath 'data' .. '/lazy/lazy.nvim'
+@@ -286,6 +315,10 @@ require('lazy').setup({
          topdelete = { text = '‾' }, ---@diagnostic disable-line: missing-fields
          changedelete = { text = '~' }, ---@diagnostic disable-line: missing-fields
        },
@@ -49,7 +76,7 @@ index 8d1f19a..bb57c36 100644
      },
    },
  
-@@ -415,6 +428,9 @@ require('lazy').setup({
+@@ -415,6 +448,9 @@ require('lazy').setup({
        vim.keymap.set('n', '<leader>sr', builtin.resume, { desc = '[S]earch [R]esume' })
        vim.keymap.set('n', '<leader>s.', builtin.oldfiles, { desc = '[S]earch Recent Files ("." for repeat)' })
        vim.keymap.set('n', '<leader>sc', builtin.commands, { desc = '[S]earch [C]ommands' })
@@ -59,7 +86,7 @@ index 8d1f19a..bb57c36 100644
        vim.keymap.set('n', '<leader><leader>', builtin.buffers, { desc = '[ ] Find existing buffers' })
  
        -- This runs on LSP attach per buffer (see main LSP attach function in 'neovim/nvim-lspconfig' config for more info,
-@@ -436,6 +452,11 @@ require('lazy').setup({
+@@ -436,6 +472,11 @@ require('lazy').setup({
            -- To jump back, press <C-t>.
            vim.keymap.set('n', 'grd', builtin.lsp_definitions, { buffer = buf, desc = '[G]oto [D]efinition' })
  
@@ -71,7 +98,7 @@ index 8d1f19a..bb57c36 100644
            -- Fuzzy find all the symbols in your current document.
            -- Symbols are things like variables, functions, types, etc.
            vim.keymap.set('n', 'gO', builtin.lsp_document_symbols, { buffer = buf, desc = 'Open Document Symbols' })
-@@ -595,6 +616,16 @@ require('lazy').setup({
+@@ -595,6 +636,16 @@ require('lazy').setup({
          end,
        })
  
@@ -88,7 +115,7 @@ index 8d1f19a..bb57c36 100644
        -- Enable the following language servers
        --  Feel free to add/remove any LSPs that you want here. They will automatically be installed.
        --  See `:help lsp-config` for information about keys and how to configure
-@@ -602,14 +633,25 @@ require('lazy').setup({
+@@ -602,14 +653,25 @@ require('lazy').setup({
        local servers = {
          -- clangd = {},
          -- gopls = {},
@@ -117,7 +144,7 @@ index 8d1f19a..bb57c36 100644
  
          stylua = {}, -- Used to format Lua code
  
-@@ -867,12 +909,35 @@ require('lazy').setup({
+@@ -867,12 +929,35 @@ require('lazy').setup({
        --  You could remove this setup call if you don't like it,
        --  and try some other statusline plugin
        local statusline = require 'mini.statusline'
@@ -158,7 +185,7 @@ index 8d1f19a..bb57c36 100644
        ---@diagnostic disable-next-line: duplicate-set-field
        statusline.section_location = function() return '%2l:%-2v' end
  
-@@ -952,13 +1017,13 @@ require('lazy').setup({
+@@ -952,13 +1037,13 @@ require('lazy').setup({
    -- require 'kickstart.plugins.lint',
    -- require 'kickstart.plugins.autopairs',
    -- require 'kickstart.plugins.neo-tree',
