@@ -10,3 +10,4 @@ lazygit           # lazygit.nvim — git UI in floating window
 ripgrep           # telescope.nvim — live_grep/grep_string pickers
 node              # mason — npm-based LSPs (vtsls, vue-language-server)
 poppler           # init.lua patch — pdftotext, opens *.pdf as read-only text
+pandoc            # init.lua patch — opens *.docx as read-only Markdown
