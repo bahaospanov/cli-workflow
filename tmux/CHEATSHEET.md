@@ -1,12 +1,12 @@
 
 All commands are prefixed by prefix command.
 Default is `C-b` (Ctrl and b)
-Now its changed to `C-leader` (Ctrl and Space)
+Now it's changed to `C-Space` (Ctrl and Space)
 
 ---
 ## Window
 New window - `<prefix>` c
-Switch window - `<prefix>` 0 (window number)
+Switch window - `<prefix>` 1 (window number, starts at 1)
 Cycle through windows - `<prefix>` n, `<prefix>` p
 Swap windows number 2(src) and 1(dst)- `:swap-window -s 2 -t 1` 
 Kill window - `<prefix>` &
@@ -14,11 +14,11 @@ Rename window - `<prefix>` ,
 
 ---
 ## Panes
-Split window verticaly into the panes - `<prefix>` %
-Split horizontaly - `<prefix>` "
+Split into left and right panes - `<prefix>` %
+Split into top and bottom panes - `<prefix>` "
 Focus pane - `<prefix>` *direction*
 Swap panes - `<prefix>` { or }
-Select pane - `<prefix>` q, then pick pane number (0,1,...99)
+Select pane - `<prefix>` q, then pick pane number (1,2,...)
 Toggle fullscreen pane - `<prefix>` z
 Turn pane into a window - `<prefix>` !
 Close pane - `<prefix>` x
@@ -32,7 +32,7 @@ List all sessions - `tmux ls`
 Attach to last session - `tmux a`
 List all sessions  - `<prefix>` s
 Kill current session - `:kill-session`
-Rename window - `<prefix>` $
+Rename session - `<prefix>` $
 Preview windows for each session - `<prefix>` w
 Detach from session - `<prefix>` d
 Kill session by name - `tmux kill-session -t mysession`
