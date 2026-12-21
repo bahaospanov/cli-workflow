@@ -1,0 +1,1169 @@
+From 0ef2e15fab282b618f1ee656ec4a991757f8790f Mon Sep 17 00:00:00 2001
+From: Bakhtiyar Ospanov <b.p.ospanov@gmail.com>
+Date: Fri, 18 Dec 2026 18:29:30 +0500
+Subject: [PATCH] feat: show kitty graphics in a tmux-hosted client
+
+Inside tmux the client turns its Kitty graphics output into tmux
+passthrough: each image is uploaded once as a virtual placement and its
+cells are drawn as Unicode placeholders, which tmux keeps as text and so
+clips, scrolls and hides with the pane.
+
+tmux drops `allow-passthrough on` output while a pane redraw is pending,
+which every synchronized frame schedules, so while attached the client
+sets its own pane to `all` and restores the previous value on exit.
+---
+ crates/ghostty-vt/src/lib.rs |  30 +-
+ src/client/frame_output.rs   |  42 +-
+ src/client/mod.rs            |   4 +
+ src/client/state.rs          |  75 +++-
+ src/client/terminal_setup.rs |   1 +
+ src/client/tmux_graphics.rs  | 827 +++++++++++++++++++++++++++++++++++
+ 6 files changed, 968 insertions(+), 11 deletions(-)
+ create mode 100644 src/client/tmux_graphics.rs
+
+diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
+index 4bf36754..29fb57bf 100644
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -215,6 +215,7 @@ const KITTY_PLACEMENT_DATA_ROWS: ffi::GhosttyKittyGraphicsPlacementData = 11;
+ 
+ static INSTALL_PNG_DECODER: Once = Once::new();
+ static KITTY_PLACEHOLDER_DIACRITICS: OnceLock<HashMap<u32, u32>> = OnceLock::new();
++static KITTY_PLACEHOLDER_DIACRITIC_LIST: OnceLock<Vec<u32>> = OnceLock::new();
+ 
+ #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+ pub enum KittyImageFormat {
+@@ -2556,13 +2557,12 @@ fn kitty_placeholder_color_to_id(color: CellColor) -> u32 {
+     }
+ }
+ 
+-fn kitty_placeholder_diacritic_index(codepoint: u32) -> Option<u32> {
+-    let map = KITTY_PLACEHOLDER_DIACRITICS.get_or_init(|| {
+-        // Reuse Ghostty's vendored table so Herdr decodes the same placeholder
+-        // row/column diacritics that libghostty accepts.
++// Reuse Ghostty's vendored table so Herdr uses the same placeholder diacritics libghostty accepts.
++fn kitty_placeholder_diacritic_list() -> &'static [u32] {
++    KITTY_PLACEHOLDER_DIACRITIC_LIST.get_or_init(|| {
+         let source =
+             include_str!("../../../vendor/libghostty-vt/src/terminal/kitty/graphics_unicode.zig");
+-        let mut map = HashMap::new();
++        let mut list = Vec::new();
+         let mut in_table = false;
+         for line in source.lines() {
+             let line = line.trim();
+@@ -2583,14 +2583,30 @@ fn kitty_placeholder_diacritic_index(codepoint: u32) -> Option<u32> {
+                 continue;
+             };
+             if let Ok(value) = u32::from_str_radix(hex, 16) {
+-                map.insert(value, map.len() as u32);
++                list.push(value);
+             }
+         }
+-        map
++        list
++    })
++}
++
++fn kitty_placeholder_diacritic_index(codepoint: u32) -> Option<u32> {
++    let map = KITTY_PLACEHOLDER_DIACRITICS.get_or_init(|| {
++        kitty_placeholder_diacritic_list()
++            .iter()
++            .enumerate()
++            .map(|(index, codepoint)| (*codepoint, index as u32))
++            .collect()
+     });
+     map.get(&codepoint).copied()
+ }
+ 
++pub fn kitty_placeholder_diacritic(index: u32) -> Option<char> {
++    kitty_placeholder_diacritic_list()
++        .get(index as usize)
++        .and_then(|codepoint| char::from_u32(*codepoint))
++}
++
+ fn kitty_virtual_placement_geometry(
+     run: KittyVirtualRun,
+     spec: KittyVirtualPlacementSpec,
+diff --git a/src/client/frame_output.rs b/src/client/frame_output.rs
+index d9e03f14..cd89a68c 100644
+--- a/src/client/frame_output.rs
++++ b/src/client/frame_output.rs
+@@ -1,5 +1,6 @@
+ use std::collections::HashSet;
+ use std::io::{self, Write as _};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Mutex, OnceLock};
+ 
+ use crate::kitty_graphics::{GraphicsOperation, GraphicsOutput};
+@@ -29,6 +30,37 @@ impl std::ops::Deref for ComposedFrame {
+ }
+ 
+ static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
++static TMUX_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
++
++pub(super) fn set_tmux_passthrough(enabled: bool) {
++    TMUX_PASSTHROUGH.store(enabled, Ordering::Release);
++}
++
++pub(super) fn graphics_bytes(graphics: &GraphicsOutput) -> Vec<u8> {
++    let mut bytes = Vec::new();
++    for operation in &graphics.operations {
++        match operation {
++            GraphicsOperation::Bytes(chunk) => bytes.extend_from_slice(chunk),
++            GraphicsOperation::Upload { control, data } => {
++                let _ = crate::kitty_graphics::write_kitty_data(&mut bytes, control, data);
++            }
++        }
++    }
++    bytes
++}
++
++pub(super) fn write_tmux_frame(
++    mut writer: impl io::Write,
++    encoded: &[u8],
++    passthrough: &[u8],
++) -> io::Result<()> {
++    writer.write_all(encoded)?;
++    if !passthrough.is_empty() {
++        record_received_kitty_graphics(passthrough);
++        writer.write_all(passthrough)?;
++    }
++    writer.flush()
++}
+ 
+ pub(super) fn write_composed_frame(
+     mut writer: impl io::Write,
+@@ -122,8 +154,16 @@ pub(super) fn clear_received_kitty_graphics(mut writer: impl io::Write) -> io::R
+     let Ok(mut set) = set.lock() else {
+         return Ok(());
+     };
++    let passthrough = TMUX_PASSTHROUGH.load(Ordering::Acquire);
+     for id in set.drain() {
+-        write!(writer, "\x1b_Ga=d,d=I,i={id},q=2;\x1b\\")?;
++        let delete = format!("\x1b_Ga=d,d=I,i={id},q=2;\x1b\\");
++        if passthrough {
++            let mut wrapped = Vec::new();
++            super::tmux_graphics::wrap(delete.as_bytes(), &mut wrapped);
++            writer.write_all(&wrapped)?;
++        } else {
++            writer.write_all(delete.as_bytes())?;
++        }
+     }
+     writer.flush()
+ }
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index f55db195..a6653374 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -39,6 +39,7 @@ mod terminal_geometry;
+ mod terminal_sessions;
+ mod terminal_setup;
+ mod timer;
++mod tmux_graphics;
+ mod transport;
+ 
+ #[cfg(test)]
+@@ -455,6 +456,7 @@ async fn run_client_loop(
+     let mut state = ClientState {
+         blit_encoder: render_ansi::BlitEncoder::new(),
+         image_files: image_files::FileTransport::from_environment(),
++        tmux_graphics: tmux_graphics::TmuxGraphics::from_environment(config.kitty_graphics_enabled),
+         mouse_capture_active: config.mouse_capture_active,
+         endpoint_mouse_capture_requested: false,
+         endpoint_sgr_pixels_requested: false,
+@@ -492,6 +494,7 @@ async fn run_client_loop(
+         detached_process_children: Vec::new(),
+         shell: config.shell_config.map(shell::ClientShellState::new),
+     };
++    frame_output::set_tmux_passthrough(state.tmux_graphics.is_some());
+     let mut federated = endpoint_catalog.has_enabled_ssh();
+     if let Some(shell) = state.shell.as_mut() {
+         shell.set_host_reports_key_releases(config.host_escape_disambiguation_active);
+@@ -827,6 +830,7 @@ async fn run_client_loop(
+             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
+             #[cfg(unix)]
+             ClientLoopEvent::StdinInput(data) => {
++                state.note_tmux_focus_input(&data);
+                 let image_bridge_active = endpoint_accepts_local_images(
+                     is_remote_client,
+                     write_stream.active_id(),
+diff --git a/src/client/state.rs b/src/client/state.rs
+index 312c65ca..c42640d4 100644
+--- a/src/client/state.rs
++++ b/src/client/state.rs
+@@ -34,6 +34,7 @@ pub(super) struct ClientState {
+     /// Stateful semantic-frame encoder used when the server sends FrameData.
+     pub(super) blit_encoder: render_ansi::BlitEncoder,
+     pub(super) image_files: image_files::FileTransport,
++    pub(super) tmux_graphics: Option<super::tmux_graphics::TmuxGraphics>,
+     pub(super) mouse_capture_active: bool,
+     pub(super) endpoint_mouse_capture_requested: bool,
+     pub(super) endpoint_sgr_pixels_requested: bool,
+@@ -105,6 +106,7 @@ impl ClientState {
+         Self {
+             blit_encoder: render_ansi::BlitEncoder::new(),
+             image_files: image_files::FileTransport::default(),
++            tmux_graphics: None,
+             mouse_capture_active: false,
+             endpoint_mouse_capture_requested: false,
+             endpoint_sgr_pixels_requested: false,
+@@ -307,8 +309,16 @@ impl ClientState {
+         if self.presentation_frozen || self.pending_native_cleanup.is_empty() {
+             return Ok(());
+         }
+-        writer.write_all(&self.pending_native_cleanup)?;
+-        writer.flush()?;
++        match self.tmux_graphics.as_mut() {
++            Some(tmux) => {
++                let passthrough = tmux.translate(&self.pending_native_cleanup);
++                frame_output::write_tmux_frame(&mut *writer, &[], &passthrough)?;
++            }
++            None => {
++                writer.write_all(&self.pending_native_cleanup)?;
++                writer.flush()?;
++            }
++        }
+         self.pending_native_cleanup.clear();
+         Ok(())
+     }
+@@ -318,10 +328,48 @@ impl ClientState {
+             return;
+         }
+         let mut stdout = io::stdout();
++        if let Some(tmux) = self.tmux_graphics.as_mut() {
++            let generation = tmux.generation();
++            let passthrough = tmux.translate(graphics);
++            if tmux.generation() != generation {
++                self.repaint_pending = true;
++            }
++            let _ = frame_output::write_tmux_frame(&mut stdout, &[], &passthrough);
++            return;
++        }
+         let _ = write_encoded_frame_with_graphics(&mut stdout, &[], graphics);
+         let _ = stdout.flush();
+     }
+ 
++    #[cfg(unix)]
++    pub(super) fn note_tmux_focus_input(&mut self, input: &[u8]) {
++        if self.presentation_frozen
++            || !input
++                .windows(3)
++                .any(|window| window == b"\x1b[I" || window == b"\x1b[O")
++        {
++            return;
++        }
++        let Some(tmux) = self.tmux_graphics.as_mut() else {
++            return;
++        };
++        let mut replay = Vec::new();
++        for event in crate::raw_input::parse_framed_input(input) {
++            match event {
++                crate::raw_input::RawInputEvent::OuterFocusGained => {
++                    replay.extend(tmux.set_focus(true));
++                }
++                crate::raw_input::RawInputEvent::OuterFocusLost => {
++                    replay.extend(tmux.set_focus(false));
++                }
++                _ => {}
++            }
++        }
++        if !replay.is_empty() {
++            let _ = frame_output::write_tmux_frame(io::stdout(), &[], &replay);
++        }
++    }
++
+     pub(super) fn present_surface_patch(
+         &mut self,
+         patch: shell::ClientComposedSurfacePatch,
+@@ -329,6 +377,10 @@ impl ClientState {
+         if self.presentation_frozen
+             || self.repaint_pending
+             || (self.kitty_graphics_enabled && !self.pending_native_cleanup.is_empty())
++            || self
++                .tmux_graphics
++                .as_ref()
++                .is_some_and(|tmux| tmux.has_placements())
+         {
+             crate::render_prof::event("client_surface_patch.fallback.repaint");
+             return Ok(false);
+@@ -570,6 +622,16 @@ impl ClientState {
+         if self.shell_mouse_capture_preference {
+             frame_data.hyperlinks.clear();
+         }
++        let tmux_passthrough = match self.tmux_graphics.as_mut() {
++            Some(tmux) if self.kitty_graphics_enabled => {
++                let mut direct = self.pending_native_cleanup.clone();
++                direct.extend(frame_output::graphics_bytes(&graphics));
++                let passthrough = tmux.translate(&direct);
++                tmux.overlay(&mut frame_data);
++                Some(passthrough)
++            }
++            _ => None,
++        };
+         let frame_data = if self.draw_host_cursor {
+             render_ansi::frame_with_drawn_cursor(frame_data)
+         } else {
+@@ -581,7 +643,14 @@ impl ClientState {
+         } else {
+             self.blit_encoder.encode(&frame_data, self.repaint_pending)
+         };
+-        if let Err(error) = self.write_composed_output(writer, &encoded.bytes, graphics) {
++        let written = match &tmux_passthrough {
++            Some(passthrough) => {
++                frame_output::write_tmux_frame(&mut *writer, &encoded.bytes, passthrough)
++                    .map(|()| self.pending_native_cleanup.clear())
++            }
++            None => self.write_composed_output(writer, &encoded.bytes, graphics),
++        };
++        if let Err(error) = written {
+             tracing::warn!(%error, "failed to present client frame");
+             self.repaint_pending = true;
+             return false;
+diff --git a/src/client/terminal_setup.rs b/src/client/terminal_setup.rs
+index 8a0a45eb..f9b1c588 100644
+--- a/src/client/terminal_setup.rs
++++ b/src/client/terminal_setup.rs
+@@ -687,6 +687,7 @@ fn restore_terminal_state(
+     #[cfg(windows)] restore_windows_input_mode: Option<u32>,
+ ) -> io::Result<()> {
+     let _ = clear_received_kitty_graphics(&mut io::stdout());
++    super::tmux_graphics::restore_passthrough();
+ 
+     // Reset modifyOtherKeys if we enabled it.
+     if reset_modify_other_keys {
+diff --git a/src/client/tmux_graphics.rs b/src/client/tmux_graphics.rs
+new file mode 100644
+index 00000000..cb5825c9
+--- /dev/null
++++ b/src/client/tmux_graphics.rs
+@@ -0,0 +1,827 @@
++//! tmux drops Kitty APC sequences and forwards only `ESC Ptmux;` passthrough, which
++//! leaves the outer cursor wherever tmux last drew, so images become virtual
++//! placements drawn as Unicode placeholder cells that tmux keeps as text.
++
++use std::collections::{BTreeMap, HashMap};
++
++use crate::protocol::FrameData;
++
++const PLACEHOLDER: char = '\u{10EEEE}';
++const MAX_REPLAY_BYTES: usize = 32 * 1024 * 1024;
++const FIRST_COLOR: u32 = 16;
++const COLORS: u32 = 240;
++const ID_SLOTS: u32 = 255 * COLORS;
++const INDEXED_COLOR: u32 = 0x01_00_00_00;
++
++#[derive(Debug, Default)]
++struct Image {
++    host_id: u32,
++    width_px: u32,
++    height_px: u32,
++    grid: Option<(u32, u32)>,
++    // `allow-passthrough on` forwards only while the pane is visible, and tmux
++    // reports a hidden pane as unfocused: keep what was sent then for a replay.
++    unconfirmed: bool,
++    replay: Option<Vec<u8>>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Cells {
++    x: u16,
++    y: u16,
++    cols: u16,
++    rows: u16,
++    col0: u32,
++    row0: u32,
++    behind_text: bool,
++}
++
++#[derive(Debug)]
++struct Upload {
++    id: u32,
++    display_header: Option<String>,
++}
++
++#[derive(Debug)]
++pub(crate) struct TmuxGraphics {
++    ids: HashMap<u32, u32>,
++    images: HashMap<u32, Image>,
++    placements: BTreeMap<(u32, u32), Cells>,
++    next_slot: u32,
++    replay_bytes: usize,
++    replay_hidden: bool,
++    focused: bool,
++    upload: Option<Upload>,
++    cursor: (u16, u16),
++    generation: u64,
++}
++
++impl Default for TmuxGraphics {
++    fn default() -> Self {
++        Self {
++            ids: HashMap::new(),
++            images: HashMap::new(),
++            placements: BTreeMap::new(),
++            next_slot: 0,
++            replay_bytes: 0,
++            replay_hidden: true,
++            focused: true,
++            upload: None,
++            cursor: (0, 0),
++            generation: 0,
++        }
++    }
++}
++
++impl TmuxGraphics {
++    #[cfg(unix)]
++    pub(crate) fn from_environment(kitty_graphics_enabled: bool) -> Option<Self> {
++        if !kitty_graphics_enabled || std::env::var_os("TMUX").is_none() {
++            return None;
++        }
++        let pane = std::env::var("TMUX_PANE").ok();
++        let mut query = vec!["display-message", "-p"];
++        if let Some(pane) = pane.as_deref() {
++            query.extend(["-t", pane]);
++        }
++        query.push("#{allow-passthrough}|#{client_termname}|#{client_termtype}");
++        let reply = tmux(&query)?;
++        let enabled = tmux_reports_graphics(&reply);
++        let widened =
++            enabled && reply.starts_with("on|") && pane.as_deref().is_some_and(widen_passthrough);
++        tracing::info!(reply = %reply.trim(), enabled, widened, "tmux host graphics");
++        enabled.then(|| Self {
++            replay_hidden: !widened,
++            ..Self::default()
++        })
++    }
++
++    #[cfg(not(unix))]
++    pub(crate) fn from_environment(_kitty_graphics_enabled: bool) -> Option<Self> {
++        None
++    }
++
++    pub(crate) fn has_placements(&self) -> bool {
++        !self.placements.is_empty()
++    }
++
++    pub(crate) fn generation(&self) -> u64 {
++        self.generation
++    }
++
++    pub(crate) fn translate(&mut self, input: &[u8]) -> Vec<u8> {
++        let mut out = Vec::with_capacity(input.len() + input.len() / 16 + 64);
++        let mut index = 0;
++        while index < input.len() {
++            let rest = &input[index..];
++            if rest.starts_with(b"\x1b_G") {
++                let Some(end) = find(&rest[3..], b"\x1b\\") else {
++                    break;
++                };
++                self.command(&rest[3..3 + end], &mut out);
++                index += 3 + end + 2;
++            } else if rest.starts_with(b"\x1b[") {
++                let Some(len) = rest[2..]
++                    .iter()
++                    .position(|byte| (0x40..=0x7e).contains(byte))
++                    .map(|position| position + 3)
++                else {
++                    break;
++                };
++                if rest[len - 1] == b'H' {
++                    self.cursor = cursor_position(&rest[2..len - 1]);
++                }
++                index += len;
++            } else if rest.starts_with(b"\x1b7") || rest.starts_with(b"\x1b8") {
++                index += 2;
++            } else {
++                out.push(rest[0]);
++                index += 1;
++            }
++        }
++        out
++    }
++
++    pub(crate) fn overlay(&self, frame: &mut FrameData) {
++        let width = usize::from(frame.width);
++        for (&(id, _), cells) in &self.placements {
++            let Some(high) = ghostty_vt::kitty_placeholder_diacritic(id >> 24) else {
++                continue;
++            };
++            let fg = INDEXED_COLOR | (id & 0xff);
++            for row in 0..cells.rows {
++                let y = cells.y.saturating_add(row);
++                let Some(row_mark) =
++                    ghostty_vt::kitty_placeholder_diacritic(cells.row0 + u32::from(row))
++                else {
++                    break;
++                };
++                if y >= frame.height {
++                    break;
++                }
++                for col in 0..cells.cols {
++                    let x = cells.x.saturating_add(col);
++                    let Some(col_mark) =
++                        ghostty_vt::kitty_placeholder_diacritic(cells.col0 + u32::from(col))
++                    else {
++                        break;
++                    };
++                    if x >= frame.width {
++                        break;
++                    }
++                    let Some(cell) = frame.cells.get_mut(usize::from(y) * width + usize::from(x))
++                    else {
++                        break;
++                    };
++                    if cells.behind_text && !cell.symbol.trim().is_empty() {
++                        continue;
++                    }
++                    cell.symbol.clear();
++                    cell.symbol.extend([PLACEHOLDER, row_mark, col_mark, high]);
++                    cell.fg = fg;
++                    cell.modifier = 0;
++                    cell.skip = false;
++                    cell.hyperlink = None;
++                }
++            }
++        }
++    }
++
++    #[cfg(any(unix, test))]
++    pub(crate) fn set_focus(&mut self, focused: bool) -> Vec<u8> {
++        if !self.replay_hidden {
++            return Vec::new();
++        }
++        let regained = focused && !self.focused;
++        self.focused = focused;
++        let mut out = Vec::new();
++        if !regained {
++            return out;
++        }
++        let mut ids = self
++            .images
++            .iter()
++            .filter(|(_, image)| image.unconfirmed)
++            .map(|(id, _)| *id)
++            .collect::<Vec<_>>();
++        ids.sort_unstable();
++        for id in ids {
++            let Some(image) = self.images.get_mut(&id) else {
++                continue;
++            };
++            image.unconfirmed = false;
++            match (image.replay.take(), image.grid) {
++                (Some(replay), _) => {
++                    self.replay_bytes -= replay.len();
++                    out.extend_from_slice(&replay);
++                }
++                (None, Some(grid)) => wrap(&virtual_placement(id, grid), &mut out),
++                (None, None) => {}
++            }
++        }
++        out
++    }
++
++    fn command(&mut self, body: &[u8], out: &mut Vec<u8>) {
++        let (header, payload) = match body.iter().position(|byte| *byte == b';') {
++            Some(split) => (&body[..split], Some(&body[split + 1..])),
++            None => (body, None),
++        };
++        let Ok(header) = std::str::from_utf8(header) else {
++            return;
++        };
++        let keys = parse_keys(header);
++        match value(&keys, 'a') {
++            None if self.upload.is_some() => {
++                let more = number(&keys, 'm') == Some(1);
++                let mut apc = b"\x1b_G".to_vec();
++                apc.extend_from_slice(body);
++                apc.extend_from_slice(b"\x1b\\");
++                if let Some(id) = self.upload.as_ref().map(|upload| upload.id) {
++                    self.send(id, &apc, out);
++                }
++                if !more {
++                    self.finish_upload(out);
++                }
++            }
++            None | Some("t") | Some("T") => self.transmit(&keys, payload, out),
++            Some("p") => {
++                let cursor = self.cursor;
++                self.place(&keys, cursor, out);
++            }
++            Some("d") => self.delete(&keys, out),
++            _ => {}
++        }
++    }
++
++    fn transmit(&mut self, keys: &[(char, &str)], payload: Option<&[u8]>, out: &mut Vec<u8>) {
++        let Some(host_id) = number(keys, 'i') else {
++            return;
++        };
++        let Some(id) = self.placeholder_id(host_id) else {
++            tracing::debug!(host_id, "tmux graphics: no free placeholder image id");
++            return;
++        };
++        let focused = self.focused;
++        let image = self.images.entry(id).or_default();
++        image.host_id = host_id;
++        image.width_px = number(keys, 's').unwrap_or(0);
++        image.height_px = number(keys, 'v').unwrap_or(0);
++        if let Some(previous) = image.replay.take() {
++            self.replay_bytes -= previous.len();
++        }
++        image.replay = (!focused).then(Vec::new);
++        let display = value(keys, 'a') == Some("T");
++        let id_text = id.to_string();
++        let header = rebuild_header(keys, &[('i', &id_text), ('a', "t")]);
++        let mut apc = format!("\x1b_G{header}").into_bytes();
++        if let Some(payload) = payload {
++            apc.push(b';');
++            apc.extend_from_slice(payload);
++        }
++        apc.extend_from_slice(b"\x1b\\");
++        self.upload = Some(Upload {
++            id,
++            display_header: display.then(|| rebuild_header(keys, &[])),
++        });
++        self.send(id, &apc, out);
++        if number(keys, 'm') != Some(1) {
++            self.finish_upload(out);
++        }
++    }
++
++    fn finish_upload(&mut self, out: &mut Vec<u8>) {
++        let Some(upload) = self.upload.take() else {
++            return;
++        };
++        let id = upload.id;
++        if let Some(header) = upload.display_header {
++            let keys = parse_keys(&header);
++            let cursor = self.cursor;
++            self.place(&keys, cursor, out);
++        }
++        let grid = self.images.get(&id).and_then(|image| image.grid);
++        let placed = self.placements.keys().any(|(placed, _)| *placed == id);
++        if let (Some(grid), true) = (grid, placed) {
++            self.send(id, &virtual_placement(id, grid), out);
++        }
++    }
++
++    fn place(&mut self, keys: &[(char, &str)], cursor: (u16, u16), out: &mut Vec<u8>) {
++        let Some(&id) = number(keys, 'i').and_then(|host_id| self.ids.get(&host_id)) else {
++            return;
++        };
++        let Some(image) = self.images.get(&id) else {
++            return;
++        };
++        let (Some(cols), Some(rows)) = (number(keys, 'c'), number(keys, 'r')) else {
++            return;
++        };
++        let source = (
++            number(keys, 'x').unwrap_or(0),
++            number(keys, 'y').unwrap_or(0),
++            number(keys, 'w').unwrap_or(0),
++            number(keys, 'h').unwrap_or(0),
++        );
++        let Some((col0, row0, grid)) =
++            geometry(cols, rows, source, (image.width_px, image.height_px))
++        else {
++            return;
++        };
++        let (Ok(cols), Ok(rows)) = (u16::try_from(cols), u16::try_from(rows)) else {
++            return;
++        };
++        let cells = Cells {
++            x: cursor.1,
++            y: cursor.0,
++            cols,
++            rows,
++            col0,
++            row0,
++            behind_text: value(keys, 'z')
++                .and_then(|z| z.parse::<i32>().ok())
++                .is_some_and(|z| z < 0),
++        };
++        let grid = match image.grid {
++            Some(current) if grid_still_fits(current, grid, &cells) => current,
++            _ => grid,
++        };
++        let placement = number(keys, 'p').unwrap_or(0);
++        if self.placements.insert((id, placement), cells) != Some(cells) {
++            self.generation += 1;
++        }
++        if image.grid != Some(grid) {
++            if let Some(image) = self.images.get_mut(&id) {
++                image.grid = Some(grid);
++            }
++            self.send(id, &virtual_placement(id, grid), out);
++        }
++    }
++
++    fn delete(&mut self, keys: &[(char, &str)], out: &mut Vec<u8>) {
++        match value(keys, 'd').unwrap_or("a") {
++            mode @ ("i" | "I") => {
++                let Some(&id) = number(keys, 'i').and_then(|host_id| self.ids.get(&host_id)) else {
++                    return;
++                };
++                let before = self.placements.len();
++                match number(keys, 'p') {
++                    Some(placement) => {
++                        self.placements.remove(&(id, placement));
++                    }
++                    None => self.placements.retain(|(placed, _), _| *placed != id),
++                }
++                if self.placements.len() != before {
++                    self.generation += 1;
++                }
++                if mode == "I" {
++                    self.forget(id, out);
++                }
++            }
++            mode @ ("a" | "A") => {
++                if !self.placements.is_empty() {
++                    self.placements.clear();
++                    self.generation += 1;
++                }
++                if mode == "A" {
++                    let mut ids = self.images.keys().copied().collect::<Vec<_>>();
++                    ids.sort_unstable();
++                    for id in ids {
++                        self.forget(id, out);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn forget(&mut self, id: u32, out: &mut Vec<u8>) {
++        let Some(image) = self.images.remove(&id) else {
++            return;
++        };
++        if let Some(replay) = image.replay {
++            self.replay_bytes -= replay.len();
++        }
++        self.ids.remove(&image.host_id);
++        if self.placements.keys().any(|(placed, _)| *placed == id) {
++            self.placements.retain(|(placed, _), _| *placed != id);
++            self.generation += 1;
++        }
++        wrap(format!("\x1b_Ga=d,d=I,i={id},q=2;\x1b\\").as_bytes(), out);
++    }
++
++    fn send(&mut self, id: u32, apc: &[u8], out: &mut Vec<u8>) {
++        let start = out.len();
++        wrap(apc, out);
++        if self.focused {
++            return;
++        }
++        let Some(image) = self.images.get_mut(&id) else {
++            return;
++        };
++        image.unconfirmed = true;
++        let Some(replay) = image.replay.as_mut() else {
++            return;
++        };
++        let added = out.len() - start;
++        if self.replay_bytes + added > MAX_REPLAY_BYTES {
++            self.replay_bytes -= replay.len();
++            image.replay = None;
++            return;
++        }
++        replay.extend_from_slice(&out[start..]);
++        self.replay_bytes += added;
++    }
++
++    fn placeholder_id(&mut self, host_id: u32) -> Option<u32> {
++        if let Some(id) = self.ids.get(&host_id) {
++            return Some(*id);
++        }
++        for _ in 0..ID_SLOTS {
++            let slot = self.next_slot;
++            self.next_slot = (self.next_slot + 1) % ID_SLOTS;
++            let id = ((1 + slot / COLORS) << 24) | (FIRST_COLOR + slot % COLORS);
++            if !self.images.contains_key(&id) {
++                self.ids.insert(host_id, id);
++                return Some(id);
++            }
++        }
++        None
++    }
++}
++
++// tmux 3.7b drops `on` passthrough while a pane redraw is pending, which every
++// synchronized-output frame schedules; `all` skips that check. In a test loop 2 of 4
++// runs lost an upload with `on` and 0 of 6 with `all`.
++#[cfg(unix)]
++static PASSTHROUGH_RESTORE: std::sync::Mutex<Option<(String, String)>> =
++    std::sync::Mutex::new(None);
++
++#[cfg(unix)]
++fn widen_passthrough(pane: &str) -> bool {
++    let Some(previous) = tmux(&["show-options", "-p", "-v", "-t", pane, "allow-passthrough"])
++    else {
++        return false;
++    };
++    if tmux(&["set-option", "-p", "-t", pane, "allow-passthrough", "all"]).is_none() {
++        return false;
++    }
++    if let Ok(mut restore) = PASSTHROUGH_RESTORE.lock() {
++        *restore = Some((pane.to_owned(), previous.trim().to_owned()));
++    }
++    true
++}
++
++pub(crate) fn restore_passthrough() {
++    #[cfg(unix)]
++    {
++        let Some((pane, previous)) = PASSTHROUGH_RESTORE
++            .lock()
++            .ok()
++            .and_then(|mut restore| restore.take())
++        else {
++            return;
++        };
++        let restored = if previous.is_empty() {
++            tmux(&["set-option", "-p", "-u", "-t", &pane, "allow-passthrough"])
++        } else {
++            tmux(&[
++                "set-option",
++                "-p",
++                "-t",
++                &pane,
++                "allow-passthrough",
++                &previous,
++            ])
++        };
++        if restored.is_none() {
++            tracing::debug!(pane, "tmux graphics: could not restore allow-passthrough");
++        }
++    }
++}
++
++#[cfg(unix)]
++fn tmux(args: &[&str]) -> Option<String> {
++    let output = std::process::Command::new("tmux")
++        .args(args)
++        .stdin(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .output()
++        .ok()?;
++    output
++        .status
++        .success()
++        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
++}
++
++pub(crate) fn wrap(sequence: &[u8], out: &mut Vec<u8>) {
++    out.extend_from_slice(b"\x1bPtmux;");
++    for byte in sequence {
++        if *byte == 0x1b {
++            out.push(0x1b);
++        }
++        out.push(*byte);
++    }
++    out.extend_from_slice(b"\x1b\\");
++}
++
++#[cfg(any(unix, test))]
++fn tmux_reports_graphics(reply: &str) -> bool {
++    let mut parts = reply.trim().split('|');
++    let passthrough = parts.next().unwrap_or_default();
++    let outer_terminal_supports_kitty_graphics = parts.take(2).any(|name| {
++        let name = name.to_ascii_lowercase();
++        ["ghostty", "kitty", "wezterm"]
++            .iter()
++            .any(|known| name.contains(known))
++    });
++    matches!(passthrough, "on" | "all") && outer_terminal_supports_kitty_graphics
++}
++
++fn virtual_placement(id: u32, (cols, rows): (u32, u32)) -> Vec<u8> {
++    format!("\x1b_Ga=p,U=1,i={id},p=1,c={cols},r={rows},q=2;\x1b\\").into_bytes()
++}
++
++fn geometry(
++    cols: u32,
++    rows: u32,
++    (x, y, width, height): (u32, u32, u32, u32),
++    (image_width, image_height): (u32, u32),
++) -> Option<(u32, u32, (u32, u32))> {
++    if cols == 0 || rows == 0 {
++        return None;
++    }
++    if (x, y, width, height) == (0, 0, 0, 0) {
++        return Some((0, 0, (cols, rows)));
++    }
++    let width = if width > 0 {
++        width
++    } else {
++        image_width.checked_sub(x)?
++    };
++    let height = if height > 0 {
++        height
++    } else {
++        image_height.checked_sub(y)?
++    };
++    if width == 0 || height == 0 {
++        return None;
++    }
++    let col0 = scale(x, cols, width);
++    let row0 = scale(y, rows, height);
++    let grid_cols = scale(image_width, cols, width).max(col0 + cols);
++    let grid_rows = scale(image_height, rows, height).max(row0 + rows);
++    Some((col0, row0, (grid_cols, grid_rows)))
++}
++
++fn grid_still_fits(current: (u32, u32), wanted: (u32, u32), cells: &Cells) -> bool {
++    current.0.abs_diff(wanted.0) <= 1
++        && current.1.abs_diff(wanted.1) <= 1
++        && cells.col0 + u32::from(cells.cols) <= current.0
++        && cells.row0 + u32::from(cells.rows) <= current.1
++}
++
++fn scale(value: u32, cells: u32, pixels: u32) -> u32 {
++    let scaled = (u64::from(value) * u64::from(cells) + u64::from(pixels) / 2) / u64::from(pixels);
++    u32::try_from(scaled).unwrap_or(u32::MAX)
++}
++
++fn cursor_position(params: &[u8]) -> (u16, u16) {
++    let mut parts = params.split(|byte| *byte == b';').map(|part| {
++        std::str::from_utf8(part)
++            .ok()
++            .and_then(|text| text.parse::<u16>().ok())
++            .unwrap_or(1)
++            .max(1)
++            - 1
++    });
++    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
++}
++
++fn parse_keys(header: &str) -> Vec<(char, &str)> {
++    header
++        .split(',')
++        .filter_map(|part| {
++            let (key, value) = part.split_once('=')?;
++            let mut chars = key.chars();
++            let key = chars.next()?;
++            chars.next().is_none().then_some((key, value))
++        })
++        .collect()
++}
++
++fn value<'a>(keys: &[(char, &'a str)], key: char) -> Option<&'a str> {
++    keys.iter()
++        .find(|(candidate, _)| *candidate == key)
++        .map(|(_, value)| *value)
++}
++
++fn number(keys: &[(char, &str)], key: char) -> Option<u32> {
++    value(keys, key).and_then(|value| value.parse().ok())
++}
++
++fn rebuild_header(keys: &[(char, &str)], replacements: &[(char, &str)]) -> String {
++    let mut header = String::new();
++    for (key, value) in keys {
++        let value = replacements
++            .iter()
++            .find(|(replaced, _)| replaced == key)
++            .map_or(*value, |(_, replacement)| *replacement);
++        if !header.is_empty() {
++            header.push(',');
++        }
++        header.push(*key);
++        header.push('=');
++        header.push_str(value);
++    }
++    header
++}
++
++fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++    haystack
++        .windows(needle.len())
++        .position(|window| window == needle)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::protocol::CellData;
++
++    const FIRST_ID: u32 = (1 << 24) | FIRST_COLOR;
++
++    fn frame(width: u16, height: u16) -> FrameData {
++        FrameData {
++            cells: vec![
++                CellData {
++                    symbol: " ".to_owned(),
++                    fg: 0,
++                    bg: 0,
++                    modifier: 0,
++                    skip: false,
++                    hyperlink: None,
++                };
++                usize::from(width) * usize::from(height)
++            ],
++            width,
++            height,
++            cursor: None,
++            hyperlinks: Vec::new(),
++            graphics: Vec::new(),
++        }
++    }
++
++    fn unwrap_passthrough(bytes: &[u8]) -> Vec<String> {
++        let text = String::from_utf8_lossy(bytes).into_owned();
++        text.split("\x1bPtmux;")
++            .filter(|part| !part.is_empty())
++            .map(|part| {
++                part.strip_suffix("\x1b\\")
++                    .unwrap_or(part)
++                    .replace("\x1b\x1b", "\x1b")
++            })
++            .collect()
++    }
++
++    fn placeholder(row: u32, col: u32, id: u32) -> String {
++        [
++            PLACEHOLDER,
++            ghostty_vt::kitty_placeholder_diacritic(row).unwrap(),
++            ghostty_vt::kitty_placeholder_diacritic(col).unwrap(),
++            ghostty_vt::kitty_placeholder_diacritic(id >> 24).unwrap(),
++        ]
++        .into_iter()
++        .collect()
++    }
++
++    #[test]
++    fn an_image_herdr_places_at_a_cell_is_drawn_by_tmux_as_placeholder_text() {
++        let mut tmux = TmuxGraphics::default();
++        let out = tmux.translate(
++            b"\x1b_Ga=t,t=d,f=32,s=40,v=90,i=10007,q=2,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\\
++              \x1b[3;5H\x1b_Ga=p,i=10007,p=4,c=2,r=2,z=0,C=1,q=2;\x1b\\",
++        );
++
++        assert_eq!(
++            unwrap_passthrough(&out),
++            [
++                format!("\x1b_Ga=t,t=d,f=32,s=40,v=90,i={FIRST_ID},q=2,m=1;AAAA\x1b\\"),
++                "\x1b_Gm=0;BBBB\x1b\\".to_owned(),
++                format!("\x1b_Ga=p,U=1,i={FIRST_ID},p=1,c=2,r=2,q=2;\x1b\\"),
++            ]
++        );
++        let mut screen = frame(8, 5);
++        tmux.overlay(&mut screen);
++        let cell = |x: usize, y: usize| &screen.cells[y * 8 + x];
++        assert_eq!(cell(4, 2).symbol, placeholder(0, 0, FIRST_ID));
++        assert_eq!(cell(5, 3).symbol, placeholder(1, 1, FIRST_ID));
++        assert_eq!(cell(4, 2).fg, INDEXED_COLOR | FIRST_COLOR);
++        assert_eq!(cell(6, 2).symbol, " ");
++        assert_eq!(cell(4, 4).symbol, " ");
++    }
++
++    #[test]
++    fn a_cropped_placement_shows_its_cells_of_the_whole_image() {
++        let mut tmux = TmuxGraphics::default();
++        tmux.translate(b"\x1b_Ga=t,f=32,s=40,v=90,i=7,q=2;AAAA\x1b\\");
++        let out = tmux.translate(b"\x1b[1;1H\x1b_Ga=p,i=7,p=1,c=2,r=1,y=45,h=45,C=1,q=2;\x1b\\");
++
++        assert_eq!(
++            unwrap_passthrough(&out),
++            [format!("\x1b_Ga=p,U=1,i={FIRST_ID},p=1,c=2,r=2,q=2;\x1b\\")]
++        );
++        let mut screen = frame(4, 2);
++        tmux.overlay(&mut screen);
++        assert_eq!(screen.cells[0].symbol, placeholder(1, 0, FIRST_ID));
++        assert_eq!(screen.cells[1].symbol, placeholder(1, 1, FIRST_ID));
++        assert_eq!(screen.cells[4].symbol, " ");
++    }
++
++    #[test]
++    fn moving_an_image_keeps_its_virtual_placement_and_deleting_it_clears_the_cells() {
++        let mut tmux = TmuxGraphics::default();
++        tmux.translate(b"\x1b_Ga=t,f=32,s=20,v=45,i=7,q=2;AAAA\x1b\\");
++        tmux.translate(b"\x1b[1;1H\x1b_Ga=p,i=7,p=1,c=1,r=1,C=1,q=2;\x1b\\");
++
++        let moved = tmux.translate(b"\x1b[2;2H\x1b_Ga=p,i=7,p=1,c=1,r=1,C=1,q=2;\x1b\\");
++        assert!(moved.is_empty());
++        let mut screen = frame(3, 3);
++        tmux.overlay(&mut screen);
++        assert_eq!(screen.cells[0].symbol, " ");
++        assert_eq!(screen.cells[4].symbol, placeholder(0, 0, FIRST_ID));
++
++        let generation = tmux.generation();
++        let deleted = tmux.translate(b"\x1b_Ga=d,d=I,i=7,q=2;\x1b\\");
++        assert_eq!(
++            unwrap_passthrough(&deleted),
++            [format!("\x1b_Ga=d,d=I,i={FIRST_ID},q=2;\x1b\\")]
++        );
++        assert!(tmux.generation() > generation);
++        assert!(!tmux.has_placements());
++        let mut screen = frame(3, 3);
++        tmux.overlay(&mut screen);
++        assert!(screen.cells.iter().all(|cell| cell.symbol == " "));
++    }
++
++    #[test]
++    fn images_sent_while_tmux_hides_the_pane_are_resent_once_on_focus() {
++        let mut tmux = TmuxGraphics::default();
++        assert!(tmux.set_focus(false).is_empty());
++        let sent = tmux.translate(
++            b"\x1b_Ga=t,f=32,s=20,v=45,i=7,q=2;AAAA\x1b\\\
++              \x1b[1;1H\x1b_Ga=p,i=7,p=1,c=1,r=1,C=1,q=2;\x1b\\",
++        );
++
++        let replay = tmux.set_focus(true);
++        assert_eq!(
++            unwrap_passthrough(&replay),
++            [
++                format!("\x1b_Ga=t,f=32,s=20,v=45,i={FIRST_ID},q=2;AAAA\x1b\\"),
++                format!("\x1b_Ga=p,U=1,i={FIRST_ID},p=1,c=1,r=1,q=2;\x1b\\"),
++            ]
++        );
++        assert_eq!(replay, sent);
++        assert!(tmux.set_focus(false).is_empty());
++        assert!(tmux.set_focus(true).is_empty());
++    }
++
++    #[test]
++    fn a_pane_with_passthrough_for_hidden_panes_never_replays() {
++        let mut tmux = TmuxGraphics {
++            replay_hidden: false,
++            ..TmuxGraphics::default()
++        };
++        tmux.set_focus(false);
++        tmux.translate(
++            b"\x1b_Ga=t,f=32,s=20,v=45,i=7,q=2;AAAA\x1b\\\
++              \x1b[1;1H\x1b_Ga=p,i=7,p=1,c=1,r=1,C=1,q=2;\x1b\\",
++        );
++
++        assert!(tmux.set_focus(true).is_empty());
++        assert_eq!(tmux.replay_bytes, 0);
++    }
++
++    #[test]
++    fn images_behind_text_leave_the_text_visible() {
++        let mut tmux = TmuxGraphics::default();
++        tmux.translate(b"\x1b_Ga=t,f=32,s=40,v=45,i=7,q=2;AAAA\x1b\\");
++        tmux.translate(b"\x1b[1;1H\x1b_Ga=p,i=7,p=1,c=2,r=1,z=-1,C=1,q=2;\x1b\\");
++        let mut screen = frame(2, 1);
++        screen.cells[1].symbol = "x".to_owned();
++
++        tmux.overlay(&mut screen);
++
++        assert_eq!(screen.cells[0].symbol, placeholder(0, 0, FIRST_ID));
++        assert_eq!(screen.cells[1].symbol, "x");
++    }
++
++    #[test]
++    fn only_a_passthrough_enabled_tmux_in_a_kitty_graphics_terminal_qualifies() {
++        assert!(tmux_reports_graphics("on|xterm-ghostty|ghostty 1.4.0\n"));
++        assert!(tmux_reports_graphics("all|xterm-kitty|kitty(0.51.1)"));
++        assert!(tmux_reports_graphics("on|xterm-256color|WezTerm 20240203"));
++        assert!(!tmux_reports_graphics("off|xterm-ghostty|ghostty 1.4.0"));
++        assert!(!tmux_reports_graphics("on|xterm-256color|Apple_Terminal"));
++        assert!(!tmux_reports_graphics(""));
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

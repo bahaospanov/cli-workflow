@@ -1,6 +1,6 @@
 # AGENT.md — for agents working in this repo
 
-This is **not an app**. It's a backup of terminal configs (ghostty, lazygit, nvim, tmux). No build, no tests, no run step — see each module's `README.md` for its own restore/backup instructions, or run root `setup.sh` to bootstrap everything.
+This is **not an app**. It's a backup of terminal configs (ghostty, lazygit, nvim, tmux, herdr). No build, no tests, no run step — see each module's `README.md` for its own restore/backup instructions, or run root `setup.sh` to bootstrap everything.
 
 ## Unusual git layout — read before touching git
 
@@ -8,7 +8,7 @@ The working tree lives **inside an iCloud-synced Obsidian vault**. To stop iClou
 
 - `.git` here is a **pointer file**, not a directory: it contains `gitdir: /Users/baha/artifacts/git-storage/term`.
 - The real git database lives at `~/artifacts/git-storage/term` (off iCloud).
-- Remote: `github.com/bahaospanov/terminal-workflow`. Covers all modules (ghostty, lazygit, nvim, tmux) in one repo.
+- Remote: `github.com/bahaospanov/terminal-workflow`. Covers all modules (ghostty, lazygit, nvim, tmux, herdr) in one repo.
 
 Implications:
 - **Don't "fix" the `.git` file by re-running `git init`** — it's correct as-is. The pointer is intentional.
