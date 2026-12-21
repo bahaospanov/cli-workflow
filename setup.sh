@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # One-command bootstrap: clone this repo, run this script, selected modules
-# (ghostty, lazygit, nvim, tmux) land on a fresh machine ready to use.
+# (ghostty, lazygit, nvim, tmux, herdr) land on a fresh machine ready to use.
 # Works on macOS and Linux.
 #
 # Usage: ./setup.sh [--only mod1,mod2 | --except mod1,mod2 | --all]
 # No flags + interactive terminal: choose modules from a menu.
-# Modules: ghostty, lazygit, tmux, nvim
+# Modules: ghostty, lazygit, tmux, nvim, herdr
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ALL_MODULES=(ghostty lazygit tmux nvim)
+ALL_MODULES=(ghostty lazygit tmux nvim herdr)
 
 usage() {
   cat <<EOF
@@ -244,6 +244,14 @@ setup_nvim() {
   "$REPO_DIR/nvim/scripts/restore-nvim.sh"
 }
 
+HERDR_STOPPED=0
+setup_herdr() {
+  echo
+  echo "==> herdr"
+  # Stops once on every fresh machine (brew trust): keep going so the summary still prints.
+  "$REPO_DIR/herdr/scripts/install-herdr.sh" || HERDR_STOPPED=1
+}
+
 # --- dispatch ---
 for mod in "${SELECTED_MODULES[@]}"; do
   "setup_$mod"
@@ -254,6 +262,8 @@ echo "==> Bootstrap complete. Remaining manual steps:"
 contains "ghostty" "${SELECTED_MODULES[@]}" && echo "  - ghostty: paste config block per instructions above (config is not auto-restored)"
 contains "nvim" "${SELECTED_MODULES[@]}" && echo "  - nvim: open nvim, run :Lazy restore, then :Mason and install tools in nvim/mason-tools.txt"
 contains "nvim" "${SELECTED_MODULES[@]}" && echo "  - nvim: image.nvim needs a Kitty-graphics terminal (Ghostty/Kitty/WezTerm) and, inside tmux, 'allow-passthrough on' in tmux.conf"
+[ "$HERDR_STOPPED" -eq 1 ] && echo "  - herdr: not installed. Do the step its ERROR above names, then run ./setup.sh --only herdr"
 if contains "ghostty" "${SELECTED_MODULES[@]}" || contains "lazygit" "${SELECTED_MODULES[@]}"; then
   echo "  - Restart ghostty/lazygit — configs are not hot-reloaded"
 fi
+exit "$HERDR_STOPPED"
