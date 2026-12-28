@@ -1,7 +1,7 @@
 From 0ef2e15fab282b618f1ee656ec4a991757f8790f Mon Sep 17 00:00:00 2001
 From: Bakhtiyar Ospanov <b.p.ospanov@gmail.com>
 Date: Fri, 18 Dec 2026 18:29:30 +0500
-Subject: [PATCH] feat: show kitty graphics in a tmux-hosted client
+Subject: [PATCH 1/2] feat: show kitty graphics in a tmux-hosted client
 
 Inside tmux the client turns its Kitty graphics output into tmux
 passthrough: each image is uploaded once as a virtual placement and its
@@ -1164,6 +1164,46 @@ index 00000000..cb5825c9
 +        assert!(!tmux_reports_graphics(""));
 +    }
 +}
+-- 
+2.54.0 (Apple Git-157)
+
+
+From f220420faf52519f695c7530f7e9931aad7c1665 Mon Sep 17 00:00:00 2001
+From: Bakhtiyar Ospanov <b.p.ospanov@gmail.com>
+Date: Mon, 28 Dec 2026 14:10:51 +0500
+Subject: [PATCH 2/2] feat: show kitty graphics in a tmux client hosted by rex
+
+Rex renders Kitty virtual placements but reports itself to tmux as
+`rex <version>` under TERM=xterm-256color, so the host terminal check
+rejected it and images were dropped. Match that name and `xterm-rex`
+exactly.
+---
+ src/client/tmux_graphics.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/client/tmux_graphics.rs b/src/client/tmux_graphics.rs
+index cb5825c9..40006b10 100644
+--- a/src/client/tmux_graphics.rs
++++ b/src/client/tmux_graphics.rs
+@@ -534,6 +534,8 @@ fn tmux_reports_graphics(reply: &str) -> bool {
+         ["ghostty", "kitty", "wezterm"]
+             .iter()
+             .any(|known| name.contains(known))
++            || name == "xterm-rex"
++            || name.split_whitespace().next() == Some("rex")
+     });
+     matches!(passthrough, "on" | "all") && outer_terminal_supports_kitty_graphics
+ }
+@@ -820,6 +822,9 @@ mod tests {
+         assert!(tmux_reports_graphics("on|xterm-ghostty|ghostty 1.4.0\n"));
+         assert!(tmux_reports_graphics("all|xterm-kitty|kitty(0.51.1)"));
+         assert!(tmux_reports_graphics("on|xterm-256color|WezTerm 20240203"));
++        assert!(tmux_reports_graphics("on|xterm-256color|rex 1.0.1"));
++        assert!(tmux_reports_graphics("on|xterm-rex|"));
++        assert!(!tmux_reports_graphics("on|xterm-256color|trex 1.0"));
+         assert!(!tmux_reports_graphics("off|xterm-ghostty|ghostty 1.4.0"));
+         assert!(!tmux_reports_graphics("on|xterm-256color|Apple_Terminal"));
+         assert!(!tmux_reports_graphics(""));
 -- 
 2.54.0 (Apple Git-157)
 

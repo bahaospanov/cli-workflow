@@ -11,7 +11,7 @@ images never appear.
 - `herdr.rb` — formula template for my local Homebrew tap `baha/local`:
   homebrew-core's 0.9.4 formula (0.9.5 has bugs) with the patch, no bottle,
   and a `revision` that marks the patched build.
-- `tmux-kitty-graphics.patch` — the fix, a `git format-patch` of my commit on
+- `tmux-kitty-graphics.patch` — the fix, a `git format-patch` of my commits on
   top of tag `v0.9.4` (`7e26bad9`).
 - `scripts/install-herdr.sh` — writes the tap's formula (`herdr.rb`, then
   `__END__`, then the patch) and has brew build herdr from source.
@@ -44,7 +44,7 @@ running herdr server can stay up.
 - tmux with `allow-passthrough on`: set in `tmux/tmux.conf`; tested on tmux
   3.7b. While attached, herdr widens its own pane to `all` and restores the
   previous value on exit.
-- Outer terminal Ghostty, Kitty or WezTerm: herdr recognizes it from tmux's
+- Outer terminal Ghostty, Kitty, WezTerm or Rex: herdr recognizes it from tmux's
   `client_termname` / `client_termtype`.
 - herdr's `kitty_graphics` setting left at its default (on).
 

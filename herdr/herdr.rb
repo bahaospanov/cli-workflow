@@ -7,7 +7,7 @@ class Herdr < Formula
   url "https://github.com/herdrdev/herdr/archive/refs/tags/v0.9.4.tar.gz"
   sha256 "ef44377e496ef674e72ce4084bb9cc5f0f52601a5688fa1708b4414fc88cb0b7"
   license "Apache-2.0"
-  revision 1
+  revision 2
 
   depends_on "rust" => :build
   depends_on "zig@0.16" => :build
